@@ -1,0 +1,272 @@
+# 把自建聊天后端从 Anthropic API 迁到 Claude Code 订阅线
+
+> 你有一个自己写的聊天网关：走 Messages API，带 `tools` 参数，自己跑 tool loop，
+> 流式转发给前端。它跑得很好，除了一件事——按 token 烧钱。
+>
+> 这篇教程讲怎么把它整体迁到 Claude Code 订阅线（`claude -p`），**体验零降级**：
+> 流式、思考过程、自定义工具、图片、缓存命中，一项不丢。全部内容来自一套
+> 生产系统三个月的真实迁移与运行（日均百轮级），示例代码为教学重写的最小版本。
+
+---
+
+## 目录
+
+1. [先把问题拆对：两个正交维度](#1-先把问题拆对两个正交维度)
+2. [进程形态选型](#2-进程形态选型)
+3. [核心难题：你的工具层怎么办——聚合 MCP 代理](#3-核心难题你的工具层怎么办聚合-mcp-代理)
+4. [保真工程：体验零降级的方法论](#4-保真工程体验零降级的方法论)
+5. [缓存与上下文水位](#5-缓存与上下文水位)
+6. [双 provider 热切与撞限降级](#6-双-provider-热切与撞限降级)
+7. [坑清单](#7-坑清单)
+8. [额度真数](#8-额度真数)
+9. [参考](#9-参考)
+
+---
+
+## 1. 先把问题拆对：两个正交维度
+
+「迁到 Claude Code」其实是两件独立的事，混在一起想会乱：
+
+- **维度 A · 推理后端**：聊天轮从 Anthropic API（按 token 计费）换成
+  `claude -p` 子进程（订阅额度）。这一步只关心进程管理和流式协议。
+- **维度 B · 工具面**：你的网关原来在 API 请求里带 `tools` 参数、自己执行
+  `tool_use`。**`claude -p` 没有这条路**——CLI 的工具宇宙只有两种：
+  内建工具（Bash/Read/Write/…）+ MCP 工具。你的自定义工具层必须换协议出口。
+
+维度 A 网上已有很好的教程（见 [参考](#9-参考)），本文只做对照总结；
+**维度 B 是本文的核心**——搜遍全网没人写过怎么把一个已有的工具后端体面地搬过去。
+
+## 2. 进程形态选型
+
+三种形态，按工程复杂度排序：
+
+| 形态 | 机制 | 适合 | 代价 |
+|---|---|---|---|
+| **① 每轮短命进程**（推荐起步） | 每条用户消息 spawn 一次 `claude -p --resume <sid>`，发一条、收完流、进程自退；session id 落盘续链 | 想最快跑通、想要最干净的进程模型（无常驻状态可烂） | 每轮固定 spawn 税 ~1s + MCP 连接等待（见 §3、§7） |
+| ② 常驻进程 | `claude -p --input-format stream-json` 起一次，stdin 持续喂消息 | 对首字延迟敏感、愿意管理长命进程（超时监护/崩溃恢复/空闲回收） | 复杂度整体上一档 |
+| ③ 交互式 CC + tmux | 驱动交互式界面 | 仅作应急预案 | 每轮携带完整交互 UI 的默认上下文，额度成本数倍 |
+
+生产建议：**从 ① 起步，延迟不可忍再升级 ②**。①的所有坑都有确定解；
+②引入的是一整类新问题（状态管理），不是一个新参数。
+
+形态 ① 的关键纪律：**用 `--resume <sid>`，绝不用 `--session-id`**。
+后者在进程崩溃后会把会话锁死（`already in use`）；前者天然幂等。
+
+## 3. 核心难题：你的工具层怎么办——聚合 MCP 代理
+
+### 3.1 为什么不能照搬
+
+API 线上你的架构长这样：
+
+```
+user → gateway → Messages API (tools=[...])
+                     ↓ tool_use
+         gateway executes the tool   ← auth / filtering / audit all live here
+                     ↓ tool_result
+                 Messages API → stream → user
+```
+
+网关是工具的**定义者和执行者**：鉴权、按用户过滤工具表、审计日志、
+敏感字段打码、面板上的逐工具开关，全长在这个 tool loop 里。
+
+`claude -p` 下这个 loop 不存在了——工具在 CLI 子进程**内部**执行，
+你收到的 `tool_use`/`tool_result` 事件是「已经做完的记录」，不是待办请求。
+唯一能把自定义工具塞进去的口子是 MCP（`--mcp-config`）。
+
+### 3.2 直挂 N 个 MCP server 的三宗病
+
+最直觉的做法是把你的每个工具服务都写进 `--mcp-config`。短命进程形态下这会立刻发病：
+
+1. **每轮握手税**：短命进程每次 spawn 都要重新连接**全部** MCP server。
+   远程 server 尤其慢——我们实测这项把每轮固定延迟拖到 7~9 秒。
+2. **偶发工具不可见**：`--mcp-config` 的连接是 CLI 后台异步做的，
+   哪个 server 慢了半拍，那一轮模型就看不到它的工具（且无报错）。
+3. **网关权力全丢**：过滤、审计、打码、开关——原来长在 tool loop 里的一切
+   都没了，因为执行不再经过你。
+
+### 3.3 解法：网关起一个聚合 MCP 代理口
+
+```
+claude -p ──(one loopback MCP connection)──→ gateway aggregate proxy
+                                                  ↓ dispatch
+                                    resident tool hub (long-lived connections
+                                    to all real tool servers, local & remote)
+                                                  ↓
+                                    auth / filtering / audit — unchanged
+```
+
+网关起一个**本机 loopback 的 MCP server**（薄壳），把常驻工具中枢的全部
+工具表暴露成一个 endpoint；`claude -p` 每轮只挂**这一个口**：
+
+```bash
+claude -p --resume "$SID" \
+  --mcp-config '{"mcpServers":{"hub":{"type":"http","url":"http://127.0.0.1:PORT/mcp"}}}' \
+  --strict-mcp-config \
+  --allowedTools "mcp__hub__*"
+```
+
+工具调用的真实执行**透传回网关常驻进程**——和 API 线走的是同一套
+连接、鉴权、过滤、审计代码。三宗病同时消失：
+
+- loopback 握手 ~1 秒级（我们实测每轮固定税从 8~9s 降到 ~3s 内）；
+- 远程 server 的连接由常驻网关持有，不再每轮重连、不再偶发缺席；
+- 网关权力原样保留，逐工具开关、按用户裁剪工具表全部照旧。
+
+### 3.4 最小示例
+
+用 [FastMCP](https://github.com/jlowin/fastmcp) 写这个代理壳，核心就是
+「启动时从常驻 hub 拉工具表，动态注册成转发函数」：
+
+```python
+# aggregate_proxy.py — minimal teaching version
+from fastmcp import FastMCP
+from your_gateway import resident_hub   # your long-lived tool hub
+
+mcp = FastMCP("hub")
+
+def make_forwarder(tool_name: str):
+    async def forward(**kwargs):
+        # executes inside the resident gateway process:
+        # auth, per-user filtering, audit logging all apply here
+        return await resident_hub.call(tool_name, kwargs)
+    return forward
+
+for tool in resident_hub.list_tools():
+    mcp.tool(name=tool.name, description=tool.description)(
+        make_forwarder(tool.name)
+    )
+
+mcp.run(transport="http", host="127.0.0.1", port=PORT)
+```
+
+真实版本还要处理：入参 schema 透传、按会话身份裁剪工具表、返回值
+序列化（注意：FastMCP 的返回注解写 `Any`，否则复杂返回值会被 schema 校验拦下）。
+
+### 3.5 内建工具给不给
+
+这是安全决策不是技术决策。`claude -p` 的内建 Bash/Write 直接跑在宿主机上，
+而你的网关工具原本各有沙箱。三档：
+
+- **全砍**（`--tools ""` 或等价配置）：动手能力全走你自己的沙箱化 MCP 工具。最安全。
+- **受限开放**：专属工作目录 + permission 规则圈路径 + 敏感路径 deny
+  （`**/.env`、`**/*token*`、数据库文件）。
+- **全开**：等于给了子进程宿主机权限。想清楚再开，凭证文件是首要攻击面——
+  子进程能读到你网关的 token，就能伪造身份调你网关的 API。
+
+## 4. 保真工程：体验零降级的方法论
+
+迁移最容易翻车的不是大架构，是「以为一样、其实缺了」的细节面。方法论一句话：
+
+> **给 API 线列一张逐项对照表，每一面标注「CC 线怎么给」，逐项验收，不抽查。**
+
+我们真实用过的对照表骨架（按你的系统裁剪）：
+
+| 面 | API 线 | CC 线怎么给 |
+|---|---|---|
+| 逐字流式 | SSE `text_delta` | `--output-format stream-json --include-partial-messages` |
+| 思考过程上屏 | `thinking_delta` | 同上事件流里有（文档没写全，实测在，见 §7） |
+| 自定义工具 | `tools` 参数 + 自跑 loop | 聚合 MCP 代理（§3） |
+| 工具调用卡片 | tool_use/tool_result 原始块 | 事件流里同名事件，形状略异，做一层归一 |
+| 图片输入 | content block `image` | stream-json 输入里同样支持，注意 base64 体积 |
+| 附件/document 块 | content block `document` | **默认会丢**——透传层要显式处理，拿纯附件消息当一等测试用例 |
+| system prompt | 请求参数 | `--system-prompt-file`（见 §4.1） |
+| 模型切换 | 请求参数 | `--model`；注意切模型 = resume 缓存全断 |
+| 用量统计 | response usage | stream-json 末尾 result 事件带 usage |
+
+### 4.1 system prompt：整体替换还是追加
+
+- `--system-prompt`（整体替换）：CLI 自带的工程化 system prompt 全部冲掉,
+  你的 persona/业务 prompt 独占。**人格保真最优**，但模型对内建工具的
+  使用调教也一起没了——如果你开了内建工具，需要在自己的 prompt 里补最小说明。
+- `--append-system-prompt`（追加）：保住 CLI 调教，但你的 prompt 前面
+  垫着一整段「你是一个 CLI 工具」——对聊天型应用是明显的染色。
+
+聊天/角色型应用建议整体替换。**用 `--system-prompt-file` 传文件**，
+不要走 argv——system 稍大就会撞参数长度限制。
+
+## 5. 缓存与上下文水位
+
+订阅线的 prompt cache 由 CLI 自管（1h TTL），你只需要守住两条：
+
+1. **resume 链不折腾就是高命中**。同一 sid 连续 `--resume`、system 不变、
+   模型不变，实测 cache_read 占比 ~99%。反过来，**换 system / 换模型 /
+   换 MCP 工具表 = 整条缓存作废**，下一轮是全量重写——把这类变更攒到
+   低峰期一起做，不要聊着聊着热切。
+2. **管住上下文水位**。长会话逼近模型上限前要主动「续杯」：新开 sid，
+   用摘要 + 最近若干轮垫底。两个真实教训：
+   - 阈值别拍脑袋。先量你们真实会话的**末轮水位分布**，阈值设在分布
+     高位之上，否则重度会话会高频触发冷重建——用户体感就是
+     「聊着聊着他突然像重新醒来」。
+   - 续杯轮换用**摘要垫底**而不是裸开新会话，重建后的第一轮才接得住话头。
+
+## 6. 双 provider 热切与撞限降级
+
+订阅线有 API 线没有的硬约束：**5 小时窗口 + 周额度**。撞了限，你的服务就失语。设计三件套：
+
+1. **双 provider 同签名**。网关里 API 线和 CC 线做成同一个接口的两个实现
+   （相同的输入结构、相同的输出事件协议），上层一个配置项分流：
+
+   ```python
+   provider = {"main_bot": "claude_code", "side_bot": "api"}
+   runner = cc_runner if provider[bot_id] == "claude_code" else api_runner
+   ```
+
+   这个开关同时就是你的回退按钮和灰度工具（先切一个角色试跑）。
+2. **撞限检测**。额度耗尽时 CLI 以报错文案（"hit your session limit /
+   weekly limit"）+ 非零退出结束。把它归一成一个专门的异常类型，
+   触发告警——**不建议自动回落到 API**：那是从「不花钱」到「开始烧钱」
+   的静默切换，应该人来按。
+3. **env scrub**。给 `claude` 子进程的环境变量里**物理去掉** API key。
+   这保证订阅线任何配置失误都不可能悄悄烧到按量计费，
+   也是「撞限即停」语义的兜底。
+
+## 7. 坑清单
+
+每条：症状 → 原因 → 解法。全部真实踩过。
+
+1. **spawn 完立刻发消息，工具偶发不可见**
+   → `--mcp-config` 连接是后台异步的 → 发消息前做 ready 探针
+   （轮询等 MCP 就绪，设下限和上限），不要祈祷。
+2. **进程崩溃后会话打不开，报 already in use**
+   → 用了 `--session-id` → 换 `--resume`。
+3. **system prompt 一大就起不来**
+   → argv 长度限制 → `--system-prompt-file` / `--append-system-prompt-file`。
+4. **换 system / 换模型后突然变慢变贵**
+   → resume 缓存全断，全量重写 → 攒批到低峰期，当成一次「冷重建」对待。
+5. **文档说没有的功能其实有**
+   → 我们至少两次被文档误导（「-p 不支持 stream-json 输入」「partial 流
+   没有 thinking_delta」——实测都有）→ **运行代码 > 文档转述**，
+   拿不准就起个进程实测，别让二手结论定架构。
+6. **CLI 升级悄悄改了输出协议**
+   → 包管理器装的 `claude` 无版本锁 → pin 版本，解析事件流用宽松模式
+   （未知事件跳过不崩），升级走灰度。
+7. **纯附件消息静默变空**
+   → 透传层只处理了 text/image 两种 content block → document 块显式透传，
+   「空正文 + 纯附件」进回归测试。
+8. **错误轮污染 resume 链**
+   → 一轮异常退出后 sid 状态不明，下一轮 resume 行为怪 → 错误轮把 sid
+   作废重建（宁可多付一次冷重建，不要带病续链）。
+
+## 8. 额度真数
+
+给一个量级参照（单一订阅、多条服务线共用）：
+
+- 主力线日均 **~100 轮**、末轮上下文水位常态 **100k+ tokens**，
+  外加一条 ~30 轮/日的副线——**三周零撞限**（期间仅两次进程级失败，均非额度）。
+- 结论不是「肯定够用」，而是：这个量级下 5h 窗口压力平滑。
+  你自己的答案只能来自**观察窗**：切换后至少跑一周，
+  盯真实 5h 曲线，别信外推。
+
+## 9. 参考
+
+- 进程协议两篇（先行者，本文 §2 的两种形态分别对应）：
+  - [claude -p 缓存与短命 resume 协议](https://pepechino.github.io/-tutorials/claude-p-cache.html)
+  - [claude -p 持久进程](https://pepechino.github.io/-tutorials/claude-p-persistent.html)
+- [Claude Code 官方文档](https://code.claude.com/docs)（headless mode / CLI reference）
+  ——所有 flag 以你安装的当前版本 `--help` 和官方文档为准。
+- [FastMCP](https://github.com/jlowin/fastmcp)（§3.4 代理壳）
+
+---
+
+*本文来自一套真实生产系统的迁移记录，教程中的代码为教学重写版。
+欢迎 issue 交流；系统本体不开源。*
