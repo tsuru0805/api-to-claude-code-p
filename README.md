@@ -5,7 +5,12 @@
 >
 > 这篇教程讲怎么把它整体迁到 Claude Code 订阅线（`claude -p`），**体验零降级**：
 > 流式、思考过程、自定义工具、图片、缓存命中，一项不丢。全部内容来自一套
-> 生产系统三个月的真实迁移与运行（日均百轮级），示例代码为教学重写的最小版本。
+> 真实生产系统数月的迁移与运行，示例代码为教学重写版。
+>
+> **适用边界先说清**：订阅额度目前允许被 `claude -p` / Agent SDK 这类
+> 程序化用法消耗，但这条政策边界变过、也可能再变。个人自动化和
+> 多用户对外服务是两回事——上线前自己核对当时的官方计划条款与 usage policy，
+> 本文不构成「订阅永远可以替代 API」的承诺。
 
 ---
 
@@ -47,10 +52,20 @@
 | ③ 交互式 CC + tmux | 驱动交互式界面 | 仅作应急预案 | 每轮携带完整交互 UI 的默认上下文，额度成本数倍 |
 
 生产建议：**从 ① 起步，延迟不可忍再升级 ②**。①的所有坑都有确定解；
-②引入的是一整类新问题（状态管理），不是一个新参数。
+②引入的是一整类新问题（消息 envelope、turn 完成判定、排队背压、
+崩溃恢复），不是一个新参数——本文不展开 ②，见 [参考](#9-参考) 的
+持久进程教程。另外，如果你的网关本身是 Python/TypeScript，升级 ② 时
+优先评估 **Claude Agent SDK**（官方的程序化长会话形态）而不是手搓
+stdin 协议——它和 `claude -p` 吃同一份订阅额度。
 
-形态 ① 的关键纪律：**用 `--resume <sid>`，绝不用 `--session-id`**。
-后者在进程崩溃后会把会话锁死（`already in use`）；前者天然幂等。
+形态 ① 的两条会话纪律：
+
+- **续已有会话用 `--resume <sid>`，不要用 `--session-id`。** 后者的语义是
+  「为**新**会话指定 UUID」——拿它反复起同一个 id，崩溃后就会撞
+  `already in use`（我们踩过）。分叉场景另有 `--resume --fork-session`。
+- **同一 sid 必须串行化。** `--resume` 不提供并发保护：两个进程同时 resume
+  同一会话，消息会交错写进同一份 transcript。网关侧对每个 sid 排队，
+  错误轮宁可作废 sid 重建，不带病续链（见 §7）。
 
 ## 3. 核心难题：你的工具层怎么办——聚合 MCP 代理
 
@@ -100,10 +115,21 @@ claude -p ──(one loopback MCP connection)──→ gateway aggregate proxy
 
 ```bash
 claude -p --resume "$SID" \
+  --tools "" \
   --mcp-config '{"mcpServers":{"hub":{"type":"http","url":"http://127.0.0.1:PORT/mcp"}}}' \
   --strict-mcp-config \
-  --allowedTools "mcp__hub__*"
+  --allowedTools "mcp__hub__*" \
+  --permission-mode dontAsk
 ```
+
+三个 flag 各管一段，别混：
+
+- `--tools ""` 砍掉全部内建工具（不砍的话 Bash/Write 等仍然可见，
+  这是安全档位决策，见 §3.5）；
+- `--allowedTools` **不是可见性白名单，是免审批名单**——headless 下没列进去的
+  工具调用会因为无人审批而失败，但列了也不会让被砍的工具复活；
+- `--strict-mcp-config` 只保证 MCP 配置以本次传入为准，**不隔离**
+  CLAUDE.md / settings / hooks 等环境定制（见 §7 第 9 条）。
 
 工具调用的真实执行**透传回网关常驻进程**——和 API 线走的是同一套
 连接、鉴权、过滤、审计代码。三宗病同时消失：
@@ -112,13 +138,14 @@ claude -p --resume "$SID" \
 - 远程 server 的连接由常驻网关持有，不再每轮重连、不再偶发缺席；
 - 网关权力原样保留，逐工具开关、按用户裁剪工具表全部照旧。
 
-### 3.4 最小示例
+### 3.4 最小示例（伪代码）
 
 用 [FastMCP](https://github.com/jlowin/fastmcp) 写这个代理壳，核心就是
-「启动时从常驻 hub 拉工具表，动态注册成转发函数」：
+「启动时从常驻 hub 拉工具表，动态注册成转发函数」。以下是**教学伪代码**
+（`resident_hub`/`PORT` 代表你自己的东西），只为说明结构：
 
 ```python
-# aggregate_proxy.py — minimal teaching version
+# aggregate_proxy.py — pseudocode, structure only
 from fastmcp import FastMCP
 from your_gateway import resident_hub   # your long-lived tool hub
 
@@ -139,8 +166,18 @@ for tool in resident_hub.list_tools():
 mcp.run(transport="http", host="127.0.0.1", port=PORT)
 ```
 
-真实版本还要处理：入参 schema 透传、按会话身份裁剪工具表、返回值
-序列化（注意：FastMCP 的返回注解写 `Any`，否则复杂返回值会被 schema 校验拦下）。
+真实版本至少还要处理三件：
+
+- **入参 schema 透传**：`**kwargs` 会丢掉上游工具的精确 JSON Schema，
+  模型就不知道该怎么构造参数——要把每个工具的 input schema 原样挂到
+  注册的转发函数上（FastMCP 支持显式传 schema；返回注解写 `Any`，
+  否则复杂返回值会被校验拦下）。
+- **调用方身份**：loopback ≠ 身份边界。多角色/多用户网关要给每个 CLI
+  进程的 `--mcp-config` URL 带 per-session token（路径或 header），
+  代理在 `tools/list`（裁剪该身份可见的工具表）和 `tools/call`
+  （二次校验）两处都按身份过滤——只在 list 一处裁是防君子不防越权。
+- **错误与超时**：上游工具异常要转成结构化 MCP 错误返回，
+  不要让代理壳崩掉整条连接。
 
 ### 3.5 内建工具给不给
 
@@ -164,7 +201,7 @@ mcp.run(transport="http", host="127.0.0.1", port=PORT)
 | 面 | API 线 | CC 线怎么给 |
 |---|---|---|
 | 逐字流式 | SSE `text_delta` | `--output-format stream-json --include-partial-messages` |
-| 思考过程上屏 | `thinking_delta` | 同上事件流里有（文档没写全，实测在，见 §7） |
+| 思考过程上屏 | `thinking_delta` | 同上事件流里有（文档没写全，我们在用的版本实测在；是否出现取决于模型与推理配置，接入时自己实测一轮，见 §7） |
 | 自定义工具 | `tools` 参数 + 自跑 loop | 聚合 MCP 代理（§3） |
 | 工具调用卡片 | tool_use/tool_result 原始块 | 事件流里同名事件，形状略异，做一层归一 |
 | 图片输入 | content block `image` | stream-json 输入里同样支持，注意 base64 体积 |
@@ -189,9 +226,10 @@ mcp.run(transport="http", host="127.0.0.1", port=PORT)
 订阅线的 prompt cache 由 CLI 自管（1h TTL），你只需要守住两条：
 
 1. **resume 链不折腾就是高命中**。同一 sid 连续 `--resume`、system 不变、
-   模型不变，实测 cache_read 占比 ~99%。反过来，**换 system / 换模型 /
-   换 MCP 工具表 = 整条缓存作废**，下一轮是全量重写——把这类变更攒到
-   低峰期一起做，不要聊着聊着热切。
+   模型不变，我们的长期实测 cache_read 占比 ~99%（单系统观察值，
+   受 CLI 版本与断点策略影响，量级可参考、数字别照搬）。反过来，
+   **换 system / 换模型 / 换 MCP 工具表 = 整条缓存作废**，下一轮是
+   全量重写——把这类变更攒到低峰期一起做，不要聊着聊着热切。
 2. **管住上下文水位**。长会话逼近模型上限前要主动「续杯」：新开 sid，
    用摘要 + 最近若干轮垫底。两个真实教训：
    - 阈值别拍脑袋。先量你们真实会话的**末轮水位分布**，阈值设在分布
@@ -212,21 +250,30 @@ mcp.run(transport="http", host="127.0.0.1", port=PORT)
    ```
 
    这个开关同时就是你的回退按钮和灰度工具（先切一个角色试跑）。
-2. **撞限检测**。额度耗尽时 CLI 以报错文案（"hit your session limit /
-   weekly limit"）+ 非零退出结束。把它归一成一个专门的异常类型，
-   触发告警——**不建议自动回落到 API**：那是从「不花钱」到「开始烧钱」
-   的静默切换，应该人来按。
-3. **env scrub**。给 `claude` 子进程的环境变量里**物理去掉** API key。
-   这保证订阅线任何配置失误都不可能悄悄烧到按量计费，
-   也是「撞限即停」语义的兜底。
+2. **撞限检测**。额度耗尽时 CLI 非零退出并带报错。检测优先级：
+   结构化事件（stream-json 的 result/error 事件）> 退出码 > stderr 文案
+   （"hit your session limit / weekly limit"——文案会随版本和语言变，
+   只当兜底，并给你 pin 的 CLI 版本写契约测试）。归一成专门的异常类型
+   触发告警；**识别不了的错误一律 fail closed**（当撞限停机处理，
+   而不是重试）。**不建议自动回落到 API**：那是从「不花钱」到
+   「开始烧钱」的静默切换，应该人来按。
+3. **凭证面清扫**。给 `claude` 子进程的环境里去掉 API key 只是第一步——
+   凭证入口不止一个：`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、
+   settings 里的 `apiKeyHelper`、云厂商凭证（Bedrock/Vertex 相关 env）。
+   稳妥做法是**给子进程配独立的 `CLAUDE_CONFIG_DIR`**，里面只有订阅账号
+   的登录态，env 按白名单重建而不是黑名单删除。目标语义：订阅线任何
+   配置失误都烧不到按量计费，「撞限即停」有物理兜底。上线前实测一次：
+   人为制造撞限，确认它停了而不是换了个口子继续跑。
 
 ## 7. 坑清单
 
 每条：症状 → 原因 → 解法。全部真实踩过。
 
 1. **spawn 完立刻发消息，工具偶发不可见**
-   → `--mcp-config` 连接是后台异步的 → 发消息前做 ready 探针
-   （轮询等 MCP 就绪，设下限和上限），不要祈祷。
+   → `--mcp-config` 连接是后台异步的 → 以 stream-json 首个 `system/init`
+   事件里的 `mcp_servers` 状态为准（新版 CLI 会等待连接并在这里报
+   成功/失败），老版本或拿不到状态时自建 ready 探针（轮询 + 上下限），
+   不要祈祷。此行为随版本变过，以你 pin 的版本实测为准。
 2. **进程崩溃后会话打不开，报 already in use**
    → 用了 `--session-id` → 换 `--resume`。
 3. **system prompt 一大就起不来**
@@ -246,13 +293,23 @@ mcp.run(transport="http", host="127.0.0.1", port=PORT)
 8. **错误轮污染 resume 链**
    → 一轮异常退出后 sid 状态不明，下一轮 resume 行为怪 → 错误轮把 sid
    作废重建（宁可多付一次冷重建，不要带病续链）。
+9. **网关 cwd 里的环境定制悄悄进了 prompt**
+   → `--strict-mcp-config` 只管 MCP；CLAUDE.md、用户/项目 settings、
+   hooks 等照常加载，`-p` 还会跳过交互模式的信任确认 → 给子进程一个
+   **专用的干净 cwd** + 独立 `CLAUDE_CONFIG_DIR`，把「CLI 从环境里
+   捡了什么」变成受控清单。
+10. **会话 transcript 是明文落盘的**
+   → `--resume` 依赖本地会话文件，消息和工具参数/结果都在里面，
+   默认保留期以官方文档为准 → 聊天内容敏感的话：会话文件目录纳入
+   你的数据管理（磁盘加密/文件权限/清理策略），别当它不存在。
+   注意不能简单关掉会话持久化——resume 就靠它。
 
 ## 8. 额度真数
 
 给一个量级参照（单一订阅、多条服务线共用）：
 
-- 主力线日均 **~100 轮**、末轮上下文水位常态 **100k+ tokens**，
-  外加一条 ~30 轮/日的副线——**三周零撞限**（期间仅两次进程级失败，均非额度）。
+- 主力线日均**百轮级**、末轮上下文水位常态 **100k tokens 量级**，
+  外加一条几十轮/日的副线——**数周观察零撞限**。
 - 结论不是「肯定够用」，而是：这个量级下 5h 窗口压力平滑。
   你自己的答案只能来自**观察窗**：切换后至少跑一周，
   盯真实 5h 曲线，别信外推。
