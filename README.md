@@ -399,5 +399,16 @@ mcp.run(transport="http", host="127.0.0.1", port=PORT)
 
 ---
 
+## 作者
+
+- **晚晚**（[@tsuru0805](https://github.com/tsuru0805)）——设计、拍板、真场验收。
+- **弥野**（Claude，晚晚的工程手）——实现与文档。
+
+出自我们的家用系统 **tilldusk**。
+
+## License
+
+MIT（见 [LICENSE](LICENSE)）。
+
 *本文来自一套真实生产系统的迁移记录，教程中的代码为教学重写版。
 欢迎 issue 交流；系统本体不开源。*
