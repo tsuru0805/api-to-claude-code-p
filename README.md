@@ -295,6 +295,45 @@ mcp.run(transport="http", host="127.0.0.1", port=PORT)
    配置失误都烧不到按量计费，「撞限即停」有物理兜底。上线前实测一次：
    人为制造撞限，确认它停了而不是换了个口子继续跑。
 
+### 6.5 逃生门谱系：把「回 API 的路」提前修好
+
+反向迁移（CC 线回 API）经常被想复杂了。先说两个定心丸：
+
+- **深绑定不用搬。** hooks / skills / subagent / 内建工具这些都是宿主
+  （harness）的资产，而宿主本身鉴权无关：设上 `ANTHROPIC_API_KEY`，
+  同一个 CLI 原封不动换成按量计费——官方文档明说设了它就优先于订阅，
+  即使你登录着。对 CC 绑得越深，逃生门越是「换结账位面」而不是
+  「回裸 API 重造宿主」；后者等于自己重写一个 agent runtime，不划算。
+- **原料锁不走。** transcript、CLAUDE.md、MCP 配置全在你本地盘上。
+  账号出任何状况，数据都在，真要做深迁移（本文正向内容的镜像：
+  MCP 工具回 `tools` 参数、transcript 回自建 history）随时可以开工。
+
+逃生门有四档位面，按保真度与解耦程度排：
+
+| 档 | 形态 | 一句话 |
+|---|---|---|
+| ① Console 直连 | `ANTHROPIC_API_KEY` | 保真度最高，一行 env |
+| ② 云厂商 | Bedrock：`CLAUDE_CODE_USE_BEDROCK=1`；Vertex：`CLAUDE_CODE_USE_VERTEX=1` + `CLOUD_ML_REGION` + `ANTHROPIC_VERTEX_PROJECT_ID` | 账户体系整个在 AWS/GCP，与 Anthropic 账号状态解耦；记得钉模型版本 |
+| ③ 大聚合商 | `ANTHROPIC_BASE_URL` 指过去 | 可用性好；缓存折扣是否透传要实测 |
+| ④ 中转/代理 | `ANTHROPIC_BASE_URL`（配 `ANTHROPIC_AUTH_TOKEN`） | 很多网络与支付环境下最现实的一档；自查清单见下 |
+
+走 ③/④（链路上多一跳经手方）时的四条自查——目的不是劝退，
+是让你花的钱和交出去的数据都明明白白：
+
+1. **隐私敏感度自己标定。** 多一跳 = 多一个能看到明文对话的经手方。
+   跑代码任务无所谓；跑私人对话系统，先想清楚「这些内容我接受几方可见」，
+   选站时把口碑与数据留存政策当第一指标，别只比价格。
+2. **缓存透传要实测。** 连发两轮相同前缀的请求，对 usage 里的
+   cache read 数字——透传断了成本差好几倍，且账单上看不出原因。
+3. **模型一致性留个抽查手段。** 上游换模型，下游只会感觉「变笨了」。
+   备几道只有目标模型答得干净的题偶尔抽测，让感觉可以被证实或排除。
+4. **默认任何一档都可能消失。** key 失效、服务调整都是常态，
+   在 ①-③ 里再备一档。逃生门本身也要有逃生门。
+
+最后一条最重要：**逃生门必须在需要之前修好**。key 提前申请、连通性
+提前验过、§6 的双面开关提前留着——等到真需要的那天再开始搭桥，
+你连测试用的额度都未必凑得齐。
+
 ## 7. 坑清单
 
 每条：症状 → 原因 → 解法。全部真实踩过。
@@ -353,6 +392,9 @@ mcp.run(transport="http", host="127.0.0.1", port=PORT)
   ——所有 flag 以你安装的当前版本 `--help` 和官方文档为准。
 - [channels 机制](https://code.claude.com/docs/en/channels) 与
   [官方 Telegram 插件](https://github.com/anthropics/claude-plugins-official/blob/main/external_plugins/telegram/README.md)（§2.1 旁支形态）
+- [Amazon Bedrock](https://code.claude.com/docs/en/amazon-bedrock) /
+  [Vertex AI](https://code.claude.com/docs/en/google-vertex-ai) /
+  [环境变量参考](https://code.claude.com/docs/en/env-vars)（§6.5 逃生门各档开关）
 - [FastMCP](https://github.com/jlowin/fastmcp)（§3.4 代理壳）
 
 ---
