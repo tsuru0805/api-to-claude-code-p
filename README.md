@@ -67,6 +67,36 @@ stdin 协议——它和 `claude -p` 吃同一份订阅额度。
   同一会话，消息会交错写进同一份 transcript。网关侧对每个 sid 排队，
   错误轮宁可作废 sid 重建，不带病续链（见 §7）。
 
+### 2.1 旁支形态：官方 channels 插件（Telegram / Discord）——为什么不是本文的路
+
+Claude Code 官方提供了 [channels 机制](https://code.claude.com/docs/en/channels)和
+[Telegram 插件](https://github.com/anthropics/claude-plugins-official/blob/main/external_plugins/telegram/README.md)：
+把一个**交互式** Claude Code session 挂到 IM bot 上，配对、消息投递、会话保持
+全由插件管。于是社区里出现了第四种形态——自制前端只做「抓 / 发 IM 消息」，
+把 IM 当消息总线，Claude 侧完全交给官方插件，`-p` / SDK 一行不碰。
+
+它的好处是真的：传输层零成本（会话生命周期归官方），聊天历史物理落在 IM 里
+（自制前端和 IM 客户端天然共享同一份记录，不用做同步）。
+**如果你的需求只是「跟自己的 Claude Code 说上话，顺便留档」，直接用它，
+不用读本文。**
+
+但它不是本文读者的路，因为插件挂上去的是一个**工程 session**，不是你的后端：
+
+| 本文要解决的 | channels 插件形态下 |
+|---|---|
+| system prompt 整体替换与保真（§4.1） | 做不到——session 是 Claude Code 身份，只能靠 CLAUDE.md / output style 往上追加 |
+| 每轮消息管线（上下文注入、过滤、会话记账、水位管理） | 管线在官方插件手里，是黑盒，没有落点 |
+| 双 provider 热切与撞限降级（§6） | 不存在——形态本身锁死单线 |
+| 自定义工具层（§3） | 唯一通的一环：交互式 session 同样能挂聚合 MCP 代理 |
+
+一句话：channels 插件解决的是**传输层**（怎么跟一个 session 说上话），
+本文解决的是**宿主层**（怎么让 Claude Code 扛起你的整个后端，体验零降级）。
+两个问题正交，别拿前者的答案去套后者。
+
+政策面顺带一提：2026-05 那次（后被撤回的）headless 计费剥离公告点名的是
+`claude -p` / Agent SDK，交互式 session 不在列——对政策敏感的读者可以把
+channels 形态当一条备用路线记着，但注意它能承载的只有上表右列那么多。
+
 ## 3. 核心难题：你的工具层怎么办——聚合 MCP 代理
 
 ### 3.1 为什么不能照搬
@@ -321,6 +351,8 @@ mcp.run(transport="http", host="127.0.0.1", port=PORT)
   - [claude -p 持久进程](https://pepechino.github.io/-tutorials/claude-p-persistent.html)
 - [Claude Code 官方文档](https://code.claude.com/docs)（headless mode / CLI reference）
   ——所有 flag 以你安装的当前版本 `--help` 和官方文档为准。
+- [channels 机制](https://code.claude.com/docs/en/channels) 与
+  [官方 Telegram 插件](https://github.com/anthropics/claude-plugins-official/blob/main/external_plugins/telegram/README.md)（§2.1 旁支形态）
 - [FastMCP](https://github.com/jlowin/fastmcp)（§3.4 代理壳）
 
 ---
