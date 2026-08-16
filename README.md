@@ -209,6 +209,13 @@ mcp.run(transport="http", host="127.0.0.1", port=PORT)
 - **错误与超时**：上游工具异常要转成结构化 MCP 错误返回，
   不要让代理壳崩掉整条连接。
 
+> **可运行版见 [`examples/`](examples/)**：聚合代理（两层 bearer 鉴权+
+> schema 透传）、session 管理（串行化+错误轮作废）、stream-json 解析器、
+> 最小 SSE 网关，四件共 36 个测试（含真 HTTP 端到端），并用真
+> `claude -p` 冒烟两条链（代理×CLI 工具真调、网关全链三轮含 resume 记忆）。
+> examples 的 README 里有跑法、冒烟记录和 CLI 版本号——首次冒烟还顺手
+> 复现了 §7 坑1 的"工具偶发不可见"，值得一看。
+
 ### 3.5 内建工具给不给
 
 这是安全决策不是技术决策。`claude -p` 的内建 Bash/Write 直接跑在宿主机上，
