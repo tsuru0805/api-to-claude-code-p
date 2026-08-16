@@ -18,7 +18,7 @@ python3 -m venv .venv && .venv/bin/pip install -r examples/requirements.txt
 .venv/bin/python -m pytest examples/tests
 ```
 
-36 个测试。网关测试用 [`tests/fake_claude.py`](tests/fake_claude.py)（讲同款
+38 个测试。网关测试用 [`tests/fake_claude.py`](tests/fake_claude.py)（讲同款
 stream-json 协议的假 CLI）驱动，覆盖 resume 链、四种失败形态（错误 result /
 崩溃 / exit 0 无终态 / 挂死超时）后的 sid 作废、"stdout 先关进程慢退"的
 EOF 竞态（干净轮不许被误杀成失败）、子进程真实所见环境的白名单断言；
