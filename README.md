@@ -10,7 +10,9 @@
 > **适用边界先说清**：订阅额度目前允许被 `claude -p` / Agent SDK 这类
 > 程序化用法消耗，但这条政策边界变过、也可能再变。个人自动化和
 > 多用户对外服务是两回事——上线前自己核对当时的官方计划条款与 usage policy，
-> 本文不构成「订阅永远可以替代 API」的承诺。
+> 本文不构成「订阅永远可以替代 API」的承诺。截至 2026-12，官方帮助页的说法是：
+> 用订阅账号登录时，`claude -p` 和 Agent SDK 仍然消耗订阅额度
+> （[Use the Claude Agent SDK with your Claude plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)）。
 
 [更新记录](CHANGELOG.md)
 
@@ -55,8 +57,8 @@
 
 生产建议：**从 ① 起步，延迟不可忍再升级 ②**。①的所有坑都有确定解；
 ②引入的是一整类新问题（消息 envelope、turn 完成判定、排队背压、
-崩溃恢复），不是一个新参数——本文不展开 ②，见 [参考](#9-参考) 的
-持久进程教程。另外，如果你的网关本身是 Python/TypeScript，升级 ② 时
+崩溃恢复），不是一个新参数——我们后来升级到 ② 的做法见 §2.2，
+协议细节见 [参考](#9-参考) 的持久进程教程。另外，如果你的网关本身是 Python/TypeScript，升级 ② 时
 优先评估 **Claude Agent SDK**（官方的程序化长会话形态）而不是手搓
 stdin 协议——它和 `claude -p` 吃同一份订阅额度。
 
@@ -98,6 +100,31 @@ Claude Code 官方提供了 [channels 机制](https://code.claude.com/docs/en/ch
 政策面顺带一提：2026-05 那次（后被撤回的）headless 计费剥离公告点名的是
 `claude -p` / Agent SDK，交互式 session 不在列——对政策敏感的读者可以把
 channels 形态当一条备用路线记着，但注意它能承载的只有上表右列那么多。
+
+### 2.2 升级到常驻进程
+
+短命形态跑稳之后，我们升级到了常驻形态：一个 `claude -p --input-format stream-json`
+进程，stdin 不关，每条用户消息写一行，读到一个 `result` 事件算一轮结束。好处是
+spawn 和 MCP 连接的固定税只在进程启动时付一次。几条做法：
+
+- **库里的 sid 仍然是唯一真相，常驻进程只是它的热实例**。这一轮该续哪条会话，
+  照旧由库里的 sid 和 §6.4 的对账决定；进程手里的 sid 和这一轮要的不一样（重建过、
+  换代过、错误轮作废过），就杀掉实例，按新 sid 重新拉起。短命形态的续链、重建、
+  对账逻辑一行不用改。
+- **进程中途换不了 system prompt 和启动参数**。人设、模型、工具表变了，同样杀掉
+  重启，用 `--resume` 续上（system prompt 的快照开关见 §7 第 12 条）。
+- **不干净的轮一律杀实例，并作废 sid**。超时、异常、客户端中途断开、`is_error`
+  结果——进程内部状态说不清，transcript 里也可能多了半轮，不赌。光杀进程不够：
+  sid 和对账记录要按 §7 第 8 条作废，下一轮按库里成功的历史重建（§6.4），
+  和短命形态的处理一致。
+- **一个会话同时只有一轮**。和 §2 的串行化同一把锁；同一个进程不能并发处理两轮。
+- **闲置的实例要回收**。很久没有消息的进程关掉，否则内存和子进程一直挂着。
+- **网关退出别留孤儿**。网关进程死掉，子进程的 stdin 随之关闭，正常情况下 CLI
+  读到 EOF 会把当前这一轮做完再退出。但这只是正常路径：工具卡住、输出管道先断，
+  都可能让它退不掉。要可靠，就让子进程跟着网关的进程组走，网关重启时先清掉
+  上一代留下的进程，再加一道超时兜底。
+- **两种形态共用一套代码**。spawn、读流、等 MCP 就绪这些部件短命和常驻共用一份，
+  别各写一份，否则修一边漏一边。
 
 ## 3. 核心难题：你的工具层怎么办——聚合 MCP 代理
 
@@ -248,7 +275,7 @@ mcp.run(transport="http", host="127.0.0.1", port=PORT)
 | 附件/document 块 | content block `document` | **默认会丢**——透传层要显式处理，拿纯附件消息当一等测试用例 |
 | system prompt | 请求参数 | `--system-prompt-file`（见 §4.1） |
 | 模型切换 | 请求参数 | `--model`；注意切模型 = resume 缓存全断 |
-| 用量统计 | response usage | stream-json 末尾 result 事件带 usage |
+| 用量统计 | response usage | stream-json 末尾 result 事件带 usage（一轮内多次调用的累计，见 §7 第 13 条） |
 
 ### 4.1 system prompt：整体替换还是追加
 
@@ -270,7 +297,8 @@ mcp.run(transport="http", host="127.0.0.1", port=PORT)
    受 CLI 版本与断点策略影响，量级可参考、数字别照搬）。反过来，
    **换 system / 换模型 / 换 MCP 工具表 = 整条缓存作废**，下一轮是
    全量重写——把这类变更攒到低峰期一起做，不要聊着聊着热切。
-2. **管住上下文水位**。长会话逼近模型上限前要主动「续杯」：新开 sid，
+2. **管住上下文水位**。水位别拿 `result` 里的累计 usage 算（§7 第 13 条）。
+   长会话逼近模型上限前要主动「续杯」：新开 sid，
    用摘要 + 最近若干轮垫底。两个真实教训：
    - 阈值别拍脑袋。先量你们真实会话的**末轮水位分布**，阈值设在分布
      高位之上，否则重度会话会高频触发冷重建——用户体感就是
@@ -361,7 +389,7 @@ CC 确实有自己的 session——`--resume <sid>` 续的是本地一份 transc
   对账记录表示的是「已经补到这里」，不是「每条都原文看过」。
 - **库对上了，不代表模型手里的上下文是完整的**。CLI 自己也会压缩会话（自动压缩、
   闲置压缩），压完以后模型看到的是摘要，对账照样显示对得上。要么关掉 CLI 的自动
-  压缩、由网关按 §5 自己管水位，要么接受这一层损失。transcript 文件丢了倒不要紧：
+  压缩、由网关按 §5 自己管水位（怎么关见 §7 第 15 条），要么接受这一层损失。transcript 文件丢了倒不要紧：
   resume 会直接报错，按错误轮作废后下一轮自然重建。
 - **换线有成本**。「补几轮」保住了 CC 这边原有的前缀，缓存还能接着用；「重建」
   是整段重写。API 那边，开了 prompt caching 的话，切过去的第一轮通常要把整段历史
@@ -466,6 +494,31 @@ CC 确实有自己的 session——`--resume <sid>` 续的是本地一份 transc
    生效的，传 `--system-prompt-snapshot off`，或者把换 prompt 当成重建（开新
    session + 回放历史，§6.4）。哪个版本开始默认打开，以官方 CLI 文档为准。
    关掉快照后，第 4 条（换 system = 缓存整段重写）就回来了。
+13. **拿 `result` 里的 usage 判断上下文水位，频繁误判「该换会话了」**
+   → `result` 事件的 usage 是这一轮**所有 API 调用的累计**：工具轮里每调一次模型，
+   都把前缀重读一遍（2.1.346 实测：一轮两次调用，输入侧 6,019 + 10,601，`result`
+   报 16,620）→ 水位取本轮**最后一次调用**的输入侧：开 `--include-partial-messages`，
+   读每次调用的 `message_start` 事件里的 usage（input + cache_read + cache_creation），
+   最后一个是「最后一次请求发出时的输入量」。它不含随后生成的回复，所以阈值要给
+   本轮输出和下一轮新增的输入留出余量。累计值只拿来记账。
+14. **每轮注入的临时上下文，在 CC 会话里越积越多**
+   → API 线每轮重新拼请求，上一轮塞进去的召回、时间、状态块，下一轮自然就没了；
+   CC 的 transcript 是流水账，写进 user 消息的东西永久留在会话里，同一段内容可能
+   被注进去好几遍 → 按注入通道记住「上次成功注入的内容」，没变就不再注，变了才注；
+   只在这一轮成功后才记账（失败轮重试要全量重注）；换会话（§6.4 的重建）后记录作废。
+   只该出现一次的提醒不参与去重。
+15. **后端的 CLI 被别处升级，行为跟着变了**
+   → 后端和你日常用的 Claude Code 共用一份安装，哪边一升级，后端就跟着换版本，
+   而上面好几条坑都随版本变 → 给后端单独放一份固定版本的 CLI，网关按绝对路径
+   调用；升级走自己的流程：先跑契约测试和冒烟，再切路径。新版本加的会话级自动行为
+   也要留意，比如 CLI 自己的自动压缩和闲置压缩（设置项 `autoCompactEnabled`、
+   `idleCompaction`）。由网关按 §5 自己管水位的话，用 `--settings` 显式关掉。
+16. **跑着跑着登录过期，后端全停**
+   → 浏览器登录（`/login`）有时限，用着也不会延长；`claude auth status --text`
+   输出里的 `Sign-in ends` 行能查到期时间（2.1.318 起）→ 后端改用
+   `claude setup-token` 生成的一年期 token，设成 `CLAUDE_CODE_OAUTH_TOKEN` 传给子进程
+   （环境白名单里显式放行这一个），到期前给自己留提醒。这个 token 只管订阅额度内的
+   推理，开不了 Remote Control，也取不到 claude.ai 上的连接器；`--bare` 模式不读它。
 
 ## 8. 额度真数
 
@@ -486,6 +539,10 @@ CC 确实有自己的 session——`--resume <sid>` 续的是本地一份 transc
   ——所有 flag 以你安装的当前版本 `--help` 和官方文档为准。
 - [channels 机制](https://code.claude.com/docs/en/channels) 与
   [官方 Telegram 插件](https://github.com/anthropics/claude-plugins-official/blob/main/external_plugins/telegram/README.md)（§2.1 旁支形态）
+- [认证](https://code.claude.com/docs/en/authentication)（§7 第 16 条：登录时限、`setup-token`）/
+  [设置项参考](https://code.claude.com/docs/en/settings-reference)（§7 第 15 条：自动压缩）
+- [Use the Claude Agent SDK with your Claude plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
+  （订阅额度与 `claude -p` 的现行说明）
 - [Amazon Bedrock](https://code.claude.com/docs/en/amazon-bedrock) /
   [Vertex AI](https://code.claude.com/docs/en/google-vertex-ai) /
   [环境变量参考](https://code.claude.com/docs/en/env-vars)（§6.5 逃生门各档开关）

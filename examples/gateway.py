@@ -94,6 +94,8 @@ def child_env() -> dict[str, str]:
         env["CLAUDE_CONFIG_DIR"] = cfg
     # Explicit, named extensions only — never "everything else too". Do NOT
     # use this to pass billing credentials back in; that defeats the fence.
+    # The one credential that belongs here is the subscription token from
+    # `claude setup-token` (CLAUDE_CODE_OAUTH_TOKEN, tutorial §7 item 16).
     for key in filter(None, os.environ.get("GATEWAY_CHILD_ENV_EXTRA", "").split(",")):
         if key in os.environ:
             env[key] = os.environ[key]
