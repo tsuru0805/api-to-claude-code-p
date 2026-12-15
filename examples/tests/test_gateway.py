@@ -109,11 +109,13 @@ async def test_hung_child_times_out_and_chain_resets(gw, monkeypatch):
 async def test_child_env_allowlist_end_to_end(gw, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-should-never-leak")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "also-never")
+    monkeypatch.setenv("USER", "someone")
     await _post_chat(gw, conv="c5")
     child_env_keys = _spawn_record(gw)["env_keys"]  # what the child REALLY saw
     assert "ANTHROPIC_API_KEY" not in child_env_keys
     assert "ANTHROPIC_AUTH_TOKEN" not in child_env_keys
     assert "PATH" in child_env_keys
+    assert "USER" in child_env_keys  # Keychain login needs it on macOS
 
 
 async def test_mcp_flags_passed_when_configured(gw, monkeypatch):
@@ -133,3 +135,95 @@ async def test_slow_exit_after_result_still_gets_done(gw, monkeypatch):
     assert not any(e["type"] == "error" for e in events)
     await _post_chat(gw, conv="c7")
     assert "--resume" in _spawn_record(gw)["argv"]  # chain committed, not killed
+
+
+# --- §6.4: one history, two lines -------------------------------------------
+
+
+def _done(events):
+    return next(e for e in events if e["type"] == "done")
+
+
+async def test_turns_land_in_history_for_the_api_line(gw):
+    await _post_chat(gw, text="hello", conv="h1")
+    msgs = gw.history.list("h1")
+    assert [(m.role, m.text, m.source) for m in msgs] == [
+        ("user", "hello", "claude_code"),
+        ("assistant", "echo:hello", "claude_code"),
+    ]
+    from examples.context_sync import to_api_messages
+
+    assert to_api_messages(msgs)[1] == {"role": "assistant", "content": "echo:hello"}
+
+
+async def test_api_turns_in_between_are_caught_up_on_the_same_session(gw):
+    assert _done(await _post_chat(gw, text="one", conv="h2"))["context"] == "fresh"
+    # Meanwhile the API line served a turn of the same conversation:
+    gw.history.append_exchange("h2", "from api", "api reply", "api")
+
+    events = await _post_chat(gw, text="two", conv="h2")
+    assert _done(events)["context"] == "caught_up"
+    argv = _spawn_record(gw)["argv"]
+    assert argv[argv.index("--resume") + 1] == "sid-fresh"  # same session kept
+    sent = events[0]["text"]  # the fake echoes what it received
+    assert "from api" in sent and "api reply" in sent and sent.endswith("two")
+    assert '"one"' not in sent  # already in the session, not replayed again
+    # The store keeps the raw text, not the replay wrapper:
+    assert gw.history.list("h2")[-2].text == "two"
+
+    events = await _post_chat(gw, text="three", conv="h2")
+    assert _done(events)["context"] == "in_sync"
+    assert events[0]["text"] == "echo:three"
+
+
+async def test_edited_history_rebuilds_a_new_session(gw):
+    await _post_chat(gw, text="one", conv="h3")
+    await _post_chat(gw, text="two", conv="h3")
+    first = gw.history.list("h3")[0]
+    gw.history.edit("h3", first.id, "one, reworded")
+
+    events = await _post_chat(gw, text="three", conv="h3")
+    assert _done(events)["context"] == "rebuilt"
+    assert "--resume" not in _spawn_record(gw)["argv"]
+    sent = events[0]["text"]
+    assert "one, reworded" in sent and "echo:two" in sent and sent.endswith("three")
+
+    events = await _post_chat(gw, text="four", conv="h3")
+    assert _done(events)["context"] == "in_sync"
+
+
+async def test_failed_turn_leaves_no_trace_in_history(gw, monkeypatch):
+    await _post_chat(gw, text="ok", conv="h4")
+    monkeypatch.setenv("FAKE_MODE", "error_result")
+    await _post_chat(gw, text="lost", conv="h4")
+    assert [m.text for m in gw.history.list("h4")] == ["ok", "echo:ok"]
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    events = await _post_chat(gw, text="again", conv="h4")
+    # Chain was invalidated by the failure; the stored history comes back as replay.
+    assert _done(events)["context"] == "fresh"
+    assert "echo:ok" in events[0]["text"]
+
+
+async def test_session_from_previous_version_is_adopted(gw, tmp_path):
+    import sqlite3
+
+    # Seed the old two-column shape the earlier example wrote... but the gw
+    # fixture already created the db; emulate an old row with no marker.
+    with sqlite3.connect(tmp_path / "sessions.db") as db:
+        db.execute("INSERT INTO sessions (conversation_id, session_id) VALUES ('old', 'sid-old')")
+    events = await _post_chat(gw, text="still there?", conv="old")
+    assert _done(events)["context"] == "adopted"
+    argv = _spawn_record(gw)["argv"]
+    assert argv[argv.index("--resume") + 1] == "sid-old"
+    events = await _post_chat(gw, text="next", conv="old")
+    assert _done(events)["context"] == "in_sync"
+
+
+async def test_budget_drop_is_reported_and_then_in_sync(gw):
+    for i in range(400):
+        gw.history.append_exchange("big", f"q{i} " + "x" * 200, f"a{i}", "api")
+    events = await _post_chat(gw, text="hello", conv="big")
+    done = _done(events)
+    assert done["context"] == "fresh" and done["replay_omitted"] > 0
+    # Lossy by design: the dropped part is not re-sent next turn.
+    assert _done(await _post_chat(gw, text="again", conv="big"))["context"] == "in_sync"

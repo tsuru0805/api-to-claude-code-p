@@ -8,6 +8,12 @@ and can't wait for MCP servers to connect, see §7 pitfall 1), parses the
 stream-json output, streams text back as SSE, and settles the session chain
 (commit on clean result, invalidate on anything else).
 
+Conversation history lives in the gateway's own store (context_sync.py,
+§6.4), not in the CLI session: each turn first checks what the stored
+session has seen against that store and resumes, catches up or rebuilds
+accordingly. Finished turns are written back to the store, which is what
+lets an API line serve the same conversation.
+
 Run (with the aggregate proxy from aggregate_proxy.py already serving):
     export PROXY_TOKEN=dev-secret
     export GATEWAY_MCP_CONFIG='{"mcpServers":{"backend":{"type":"http",
@@ -21,8 +27,9 @@ Run (with the aggregate proxy from aggregate_proxy.py already serving):
       -d '{"conversation_id": "demo", "text": "hi"}'
 
 Needs Python >= 3.11 (asyncio.timeout). Deliberately out of scope here (see
-tutorial): images, queueing/backpressure, provider hot-switch, and the
-wait-for-MCP-ready handshake — this example writes the message immediately
+tutorial): images, queueing/backpressure, the API-line runner itself (it
+only has to read/write the same HistoryStore), and the wait-for-MCP-ready
+handshake — this example writes the message immediately
 after spawn, which is fine without MCP; with MCP attached, delay the write
 until the init event reports your servers connected (§7 pitfall 1).
 """
@@ -40,6 +47,7 @@ from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from .context_sync import IN_FLIGHT, HistoryStore, plan_turn, sync_marker
 from .session_manager import SessionManager
 from .stream_parser import MAX_LINE_BYTES, StreamParser
 
@@ -52,7 +60,12 @@ DB_PATH = os.environ.get("GATEWAY_DB", "./sessions.db")
 # CLAUDE.md, hooks) — hence the dedicated CLAUDE_CONFIG_DIR and the neutral
 # spawn cwd below. §6.3 has the full checklist; test yours by forcing a
 # limit-hit and watching that it STOPS instead of switching billing lanes.
-_CHILD_ENV_ALLOWLIST = ("HOME", "PATH", "SHELL", "TERM", "LANG", "LC_ALL", "TMPDIR")
+# USER is load-bearing on macOS: without it, recent CLI versions can't read the
+# subscription login from the Keychain and fail with a misleading
+# "401 OAuth access token is invalid" (seen on 2.1.346; 2.1.201 didn't need it).
+_CHILD_ENV_ALLOWLIST = (
+    "HOME", "USER", "PATH", "SHELL", "TERM", "LANG", "LC_ALL", "TMPDIR",
+)
 
 
 def claude_cmd() -> list[str]:
@@ -99,6 +112,7 @@ def mcp_args() -> list[str]:
 
 app = FastAPI()
 sessions = SessionManager(DB_PATH)
+history = HistoryStore(DB_PATH)
 
 
 class ChatIn(BaseModel):
@@ -120,6 +134,10 @@ def _user_message(text: str) -> bytes:
 
 async def _run_turn(body: ChatIn) -> AsyncIterator[str]:
     async with sessions.turn(body.conversation_id) as turn:
+        prior = history.list(body.conversation_id)
+        plan = plan_turn(
+            prior, turn.resume_session_id, turn.synced_count, turn.synced_fp
+        )
         argv = [
             *claude_cmd(),
             "-p",
@@ -129,8 +147,11 @@ async def _run_turn(body: ChatIn) -> AsyncIterator[str]:
             "stream-json",
             "--verbose",
             *mcp_args(),
-            *turn.resume_args(),
+            *(turn.resume_args() if plan.resume else []),
         ]
+        composed = plan.compose(body.text)
+        if plan.resume:
+            turn.mark_in_flight(IN_FLIGHT)
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.PIPE,
@@ -146,9 +167,10 @@ async def _run_turn(body: ChatIn) -> AsyncIterator[str]:
         parser = StreamParser()
         failed = False
         usage: dict[str, Any] = {}
+        reply: list[str] = []
         assert proc.stdin is not None and proc.stdout is not None
         try:
-            proc.stdin.write(_user_message(body.text))
+            proc.stdin.write(_user_message(composed.text))
             await proc.stdin.drain()
             proc.stdin.close()
 
@@ -156,6 +178,7 @@ async def _run_turn(body: ChatIn) -> AsyncIterator[str]:
                 async for raw in proc.stdout:
                     for ev in parser.feed(raw):
                         if ev.kind == "text" and not failed:
+                            reply.append(ev.data["text"])
                             yield _sse({"type": "text", "text": ev.data["text"]})
                         elif ev.kind == "error":
                             if not failed:  # first error wins; then drain
@@ -203,8 +226,26 @@ async def _run_turn(body: ChatIn) -> AsyncIterator[str]:
         # Settle the chain (§7: unknown errors are treated as failed turns,
         # never retried blindly on the same sid) and only now report "done".
         if not failed and rc == 0 and parser.finished_clean() and parser.session_id:
-            turn.commit(parser.session_id)
-            yield _sse({"type": "done", "usage": usage})
+            # Store first, then commit the marker of exactly what this
+            # session has now seen: the prior history + this exchange. (If
+            # another writer slipped a message in between, its id sits in
+            # the middle, the fingerprint won't match next turn, and the
+            # session gets rebuilt rather than trusted.)
+            user_msg, reply_msg = history.append_exchange(
+                body.conversation_id, body.text, "".join(reply), source="claude_code"
+            )
+            turn.commit(parser.session_id, *sync_marker([*prior, user_msg, reply_msg]))
+            yield _sse(
+                {
+                    "type": "done",
+                    "usage": usage,
+                    "context": plan.reason,
+                    # Replay dropped for budget: committed as "brought up to
+                    # date" anyway — lossy by design; summarize it in production.
+                    "replay_omitted": composed.omitted,
+                    "replay_truncated": composed.truncated,
+                }
+            )
         else:
             turn.invalidate()
             if not failed:
